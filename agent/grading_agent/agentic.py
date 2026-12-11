@@ -37,6 +37,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -45,6 +46,7 @@ from pydantic import BaseModel, Field
 from .models import (
     ArtifactKind,
     ArtifactResult,
+    CannotEvaluateReason,
     GradedSubmission,
     Module,
     NotAssessedReason,
@@ -250,14 +252,21 @@ def build_tools(
     video_path: Optional[str],
     note_path: Optional[str],
     history_lookup,
-    frame_dir: str = "/tmp/agent_frames",
+    frame_dir: Optional[str] = None,
 ):
     """Create the tool set for one submission.
 
     Bound per submission so the agent cannot reach another student's media. The
     SDK is imported here so this module stays importable without it.
+
+    Frames are written to a directory private to this submission (a fresh temp
+    directory unless one is given) and deleted as soon as they have been read:
+    a shared, fixed directory would let one student's frames be picked up for
+    another, and would keep children's images on disk indefinitely.
     """
     from agents import function_tool
+
+    frame_dir = frame_dir or tempfile.mkdtemp(prefix="agent_frames_")
 
     @function_tool
     def get_module(module_id: str) -> str:
@@ -297,6 +306,7 @@ def build_tools(
         """
         if not video_path:
             return "No video was uploaded."
+        audio = None
         try:
             audio = _extract_audio(video_path)
             from openai import OpenAI
@@ -307,6 +317,9 @@ def build_tools(
         except Exception as exc:                       # noqa: BLE001
             return (f"TRANSCRIPTION UNAVAILABLE ({exc}). Treat speech-dependent "
                     f"parameters as not assessable. Do NOT report the video as silent.")
+        finally:
+            if audio is not None:
+                shutil.rmtree(os.path.dirname(audio), ignore_errors=True)
 
     @function_tool
     def look_at_video_frames(at_seconds: list[float]) -> str:
@@ -320,11 +333,15 @@ def build_tools(
         paths = _extract_frames(video_path, at_seconds, frame_dir)
         if not paths:
             return "Could not extract frames at those timestamps."
-        return _describe_images(
-            paths,
-            "Describe only what is visible: is the person facing the camera, are their "
-            "hands in shot and moving, is the framing close or wide. Do not speculate "
-            "about how they feel or what kind of student they are.")
+        try:
+            return _describe_images(
+                paths,
+                "Describe only what is visible: is the person facing the camera, are "
+                "their hands in shot and moving, is the framing close or wide. Do not "
+                "speculate about how they feel or what kind of student they are.")
+        finally:
+            for p in paths:
+                Path(p).unlink(missing_ok=True)
 
     @function_tool
     def read_note() -> str:
@@ -406,7 +423,7 @@ def build_tools(
         return json.dumps(history_lookup(student_id), ensure_ascii=False)
 
     return [get_module, get_video_facts, transcribe_video, look_at_video_frames,
-            read_note, check_hindi_answer, get_student_history]
+            read_note, check_hindi_answer, check_coverage, get_student_history]
 
 
 # ---------------------------------------------------------------------------
@@ -467,6 +484,9 @@ def referee(
     rubric: Rubric,
     previous_ratings: tuple[float, ...] = (),
     module_check: "ModuleVerification | None" = None,
+    *,
+    video_uploaded: Optional[bool] = None,
+    note_uploaded: Optional[bool] = None,
 ) -> GradedSubmission:
     """Turn the agent's judgement into a graded submission, safely.
 
@@ -475,7 +495,18 @@ def referee(
     scores stay in range, abstentions stay abstentions, evidence is present,
     off-topic suspends rather than zeroes, and the arithmetic is ours so two
     people can check it by hand.
+
+    ``video_uploaded`` / ``note_uploaded`` say whether the student actually sent
+    each artifact (defaulting to whether the submission carries a path). They
+    matter because an artifact the agent returned nothing for is only "missing"
+    — scored 0 — if the student never uploaded it. If they did, the gap is ours
+    and the artifact is not evaluated instead.
     """
+    if video_uploaded is None:
+        video_uploaded = bool(submission.video_path)
+    if note_uploaded is None:
+        note_uploaded = bool(submission.note_path)
+
     violations = []
     for text in (evaluation.feedback_en, evaluation.feedback_hi,
                  evaluation.for_the_teacher):
@@ -525,10 +556,8 @@ def referee(
     if wrong_slot:
         off_topic = False
 
-    video = build_artifact_result(ArtifactKind.VIDEO, video_scores) if video_scores \
-        else build_artifact_result(ArtifactKind.VIDEO, missing=True)
-    note = build_artifact_result(ArtifactKind.NOTE, note_scores) if note_scores \
-        else build_artifact_result(ArtifactKind.NOTE, missing=True)
+    video = _artifact_from(ArtifactKind.VIDEO, video_scores, video_uploaded)
+    note = _artifact_from(ArtifactKind.NOTE, note_scores, note_uploaded)
 
     if wrong_slot:
         # The work may be perfectly good — it is filed under the wrong task. So
@@ -633,6 +662,22 @@ def referee(
     return graded
 
 
+def _artifact_from(kind: ArtifactKind, scores: list[ParameterScore],
+                   uploaded: bool) -> ArtifactResult:
+    """Build one artifact's result from the agent's scores.
+
+    No scores and nothing uploaded is genuinely missing work (a 0). No scores
+    for something the student *did* upload is our failure — the agent never
+    judged it — and must never become a 0 or a "you did not upload" message.
+    """
+    if scores:
+        return build_artifact_result(kind, scores)
+    if uploaded:
+        return build_artifact_result(
+            kind, cannot_evaluate=CannotEvaluateReason.PROCESSING_FAILURE)
+    return build_artifact_result(kind, missing=True)
+
+
 def _delivery_only(scores) -> list[ParameterScore]:
     """The parameters that stay true when the module turns out to be wrong."""
     return [s for s in scores if s.parameter in DELIVERY_PARAMETERS]
@@ -697,7 +742,8 @@ async def evaluate(
     )
 
     result = await Runner.run(agent, prompt)
-    return referee(result.final_output, submission, module, rubric, previous_ratings)
+    return referee(result.final_output, submission, module, rubric, previous_ratings,
+                   video_uploaded=bool(video_path), note_uploaded=bool(note_path))
 
 
 # ---------------------------------------------------------------------------
@@ -726,15 +772,22 @@ def _extract_audio(video_path: str) -> str:
 
     16 kHz mono MP3 is what speech recognition uses anyway; the video track is
     the whole reason a 3-minute clip breaks the upload limit.
+
+    Written to a fresh private temp directory every time, never cached by file
+    name: phone exports are routinely all called ``video.mp4``, and a cache
+    keyed on the name would hand one student's speech to the next. The caller
+    deletes the directory once the transcript is back.
     """
-    import subprocess, tempfile, os
-    out = os.path.join(tempfile.gettempdir(),
-                       os.path.basename(video_path) + ".16k.mp3")
-    if not os.path.exists(out):
+    out_dir = tempfile.mkdtemp(prefix="agent_audio_")
+    out = os.path.join(out_dir, "audio.16k.mp3")
+    try:
         subprocess.run(
             ["ffmpeg", "-y", "-i", video_path, "-vn",
              "-ac", "1", "-ar", "16000", "-b:a", "64k", out],
             check=True, capture_output=True)
+    except BaseException:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise
     return out
 
 
