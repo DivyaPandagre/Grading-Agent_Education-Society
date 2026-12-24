@@ -247,3 +247,104 @@ class TestCoverageChecksBeforeScoring(unittest.TestCase):
         g = referee(unchecked, SUB, MODULE, self.rubric)
         self.assertIsNotNone(g.video.rating)
         self.assertFalse(any("off_topic" in f for f in g.flags))
+
+
+# ---------------------------------------------------------------------------
+# Regression tests from code review
+# ---------------------------------------------------------------------------
+
+import os
+import sys
+import types
+from unittest import mock
+
+from grading_agent import agentic
+
+
+class TestUploadedButUnjudgedIsNotAZero(unittest.TestCase):
+    """An artifact the agent returned nothing for is only 'missing' if the
+    student never uploaded it. Otherwise the gap is ours, not theirs."""
+
+    def setUp(self):
+        self.rubric = Rubric.load()
+
+    def test_uploaded_video_with_no_judgements_is_not_evaluated(self):
+        g = referee(evaluation(video=[]), SUB, MODULE, self.rubric,
+                    video_uploaded=True, note_uploaded=True)
+        self.assertFalse(g.video.missing)
+        self.assertIsNotNone(g.video.cannot_evaluate)
+        self.assertIsNone(g.video.rating)
+        # The note's rating stands alone — no 0 blended in.
+        self.assertEqual(g.overall_rating, 5.0)
+        self.assertIsNone(g.video.student_message)
+
+    def test_upload_defaults_to_the_submissions_paths(self):
+        sub = Submission("sub-2", "STU-1", MODULE.module_id,
+                         video_path="v.mp4", note_path="n.jpg")
+        g = referee(evaluation(note=[]), sub, MODULE, self.rubric)
+        self.assertFalse(g.note.missing)
+        self.assertIsNotNone(g.note.cannot_evaluate)
+
+    def test_not_uploaded_is_still_missing(self):
+        g = referee(evaluation(video=[]), SUB, MODULE, self.rubric,
+                    video_uploaded=False, note_uploaded=True)
+        self.assertTrue(g.video.missing)
+
+
+class TestAgentToolSet(unittest.TestCase):
+    def _tools(self, **kw):
+        fake = types.ModuleType("agents")
+        fake.function_tool = lambda fn: fn
+        with mock.patch.dict(sys.modules, {"agents": fake}):
+            return agentic.build_tools(lambda _id: MODULE, None, None,
+                                       lambda _sid: {}, **kw)
+
+    def test_check_coverage_is_given_to_the_agent(self):
+        names = [t.__name__ for t in self._tools()]
+        self.assertIn("check_coverage", names)
+
+    def test_each_submission_gets_its_own_frame_directory(self):
+        a = self._tools()
+        b = self._tools()
+        # The directory is captured in the closure of look_at_video_frames.
+        def frame_dir(tools):
+            fn = next(t for t in tools if t.__name__ == "look_at_video_frames")
+            cells = dict(zip(fn.__code__.co_freevars,
+                             (c.cell_contents for c in fn.__closure__)))
+            return cells["frame_dir"]
+        da, db = frame_dir(a), frame_dir(b)
+        try:
+            self.assertNotEqual(da, db)
+        finally:
+            os.rmdir(da)
+            os.rmdir(db)
+
+
+class TestAudioIsNeverSharedBetweenStudents(unittest.TestCase):
+    def test_same_file_name_gives_different_audio_files(self):
+        with mock.patch.object(agentic.subprocess, "run") as run:
+            a = agentic._extract_audio("/media/STU-1/video.mp4")
+            b = agentic._extract_audio("/media/STU-2/video.mp4")
+        try:
+            self.assertNotEqual(a, b)
+            self.assertEqual(run.call_count, 2)   # no cache hit for the second
+        finally:
+            for p in (a, b):
+                os.rmdir(os.path.dirname(p))
+
+    def test_failed_extraction_leaves_nothing_behind(self):
+        made = []
+        real_mkdtemp = agentic.tempfile.mkdtemp
+
+        def tracking_mkdtemp(**kw):
+            d = real_mkdtemp(**kw)
+            made.append(d)
+            return d
+
+        with mock.patch.object(agentic.tempfile, "mkdtemp", tracking_mkdtemp), \
+             mock.patch.object(agentic.subprocess, "run",
+                               side_effect=RuntimeError("no ffmpeg")):
+            with self.assertRaises(RuntimeError):
+                agentic._extract_audio("/media/STU-1/video.mp4")
+        self.assertEqual(len(made), 1)
+        self.assertFalse(os.path.exists(made[0]))
